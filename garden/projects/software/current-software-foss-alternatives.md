@@ -29,3 +29,10 @@ Below is a snapshot of my active daily drivers alongside the free and open-sourc
 
 * **Where my current stack already wins:** **SolidCraft** and **Rayforge** are already open-source and fit together cleanly for parametric parts, laser cutting, and CNC jobs. **Affinity Designer** and **DaVinci Resolve** remain much faster and more reliable for intricate multi-artboard layouts, color grading, and high-bitrate B-roll timelines.
 * **Where the new Rust/ArtCraft tools fit best:** Rather than full replacements today, **VectorCraft** and **CADCraft** (`cadcraft-cli`) work well as lightweight, scriptable sidecars—especially for automated SVG/DXF cleanup, batch format conversion, or MCP-driven geometry generation feeding into Rayforge.
+
+## Personal Notes
+
+### Affinity Designer
+
+* Originally chose Affinity because of its one-time purchase model at a time when most creative software was moving to subscriptions—bought both Affinity and Affinity 2.
+* The company has since shifted to offering its entire software suite for free.
