@@ -3,6 +3,8 @@ title: "Deepfield: Footage Organization Database & Media Pipeline"
 tags:
   - vlog
   - video
+  - photography
+  - darktable
   - software
   - python
   - database
@@ -15,7 +17,7 @@ tags:
 
 **Deepfield** (`/Volumes/deepfield`) is a dedicated high-capacity storage volume, SQLite metadata catalog, and automated media pipeline designed to organize, triage, and archive large volumes of raw video, aerial drone flights, and photo assets.
 
-Working with high-bitrate cameras, FPV quadcopters, action cameras, and phones quickly generates hundreds of gigabytes of unstructured files. Deepfield solves this through a unified workflow: single-step ingestion, automated EXIF/GPS reverse geocoding, flight telemetry muxing, a browser-based keyboard review application, and lossless in-place trimming before editing in DaVinci Resolve or archiving to the cloud.
+Working with high-bitrate cameras, FPV quadcopters, action cameras, and phones quickly generates hundreds of gigabytes of unstructured files. Deepfield solves this through a unified workflow: single-step ingestion into a staging queue, automated EXIF/GPS reverse geocoding, flight telemetry muxing, a browser-based keyboard/voice review application, lossless in-place video trimming, and non-destructive XMP sidecar generation before editing videos in DaVinci Resolve, developing RAW stills in **Darktable**, or archiving to the cloud.
 
 ---
 
@@ -25,8 +27,9 @@ The volume is partitioned into standardized top-level directories to separate in
 
 | Directory | Purpose |
 | :--- | :--- |
-| `00_unprocessed/` | Temporary intake staging folder for SD card, drone, and phone dumps. |
-| `01_raw_footage/` | Master chronological archive (`YYYY_MM/01_videos/` and `02_stills/`), SQLite database, and review tools. |
+| `00_unprocessed/` | Temporary intake drop folder for raw SD card, drone, and phone dumps. |
+| `01_raw_footage/00_staging/` | Active review staging area (`01_videos/` and `02_stills/`) for standardized `unreviewed` files awaiting culling, GPS correlation, and descriptions. |
+| `01_raw_footage/` | Master chronological finalized archive (`YYYY_MM/01_videos/` and `02_stills/`), SQLite database, and review tools. |
 | `02_audio/` | Music tracks, sound effects libraries, and voiceover stems. |
 | `03_other_assets/` | Motion graphics, channel branding, overlay assets, and logos. |
 | `04_project_files/` | DaVinci Resolve project archives (`.drp`), timeline backups, and project databases. |
@@ -77,7 +80,7 @@ flowchart TD
         IngestScript --> Exif["Extract EXIF, Specs & Hardware GPS"]
         IngestScript --> Telemetry["Mux BetaFPV/Walksnail SRT Subtitles"]
         IngestScript --> Geo["Reverse Geocode Location Slug"]
-        IngestScript --> Move["Move to YYYY_MM/ Archive"]
+        IngestScript --> Move["Move to 00_staging/"]
         IngestScript --> DB["Register in footage_review.db (status='unreviewed')"]
     end
 
@@ -85,20 +88,22 @@ flowchart TD
         DB --> WebApp["Review Footage.command / app.py"]
         WebApp --> Scrub["Fast SMB Range Scrubbing"]
         WebApp --> Trim["In-Place Lossless Trim (FFmpeg)"]
-        WebApp --> Cull["Cull Bad Takes -> #recycle/"]
-        WebApp --> Label["Stage Scene Descriptions & GPS"]
+        WebApp --> Cull["Stage Rejections -> #recycle/"]
+        WebApp --> Label["Stage Descriptions, Tags & GPS"]
     end
 
     subgraph Commit ["3. Batch Apply & Finalize"]
         Label --> ApplyScript["apply_labels.py"]
-        ApplyScript --> ExifEmbed["Embed GPS via ExifTool"]
-        ApplyScript --> Rename["In-Place Rename (Strip _unreviewed)"]
+        ApplyScript --> ExifEmbed["Embed EXIF (Video/JPEG) or Write .xmp Sidecar (RAW)"]
+        ApplyScript --> Rename["Rename & Move 00_staging/ -> YYYY_MM/"]
         ApplyScript --> Status["Set status='reviewed'"]
     end
 
-    subgraph EditArchive ["4. Edit & Cloud Sync"]
-        Status --> Resolve["Import to DaVinci Resolve"]
+    subgraph EditArchive ["4. Develop, Edit & Cloud Sync"]
+        Status --> Darktable["Darktable (Add YYYY_MM/02_stills in-place)"]
+        Status --> Resolve["DaVinci Resolve (Videos)"]
         Status --> CloudSync["Selective Sync via Insync (Google Drive)"]
+        Darktable -.->|"🎨 Sync DT (Ratings, Color Labels & Prune)"| DB
     end
 ```
 
@@ -112,12 +117,13 @@ Scans incoming media from `00_unprocessed/`, standardizes filenames, and moves a
 - **Batch Metadata Extraction**: Queries ExifTool once across candidate files for capture timestamps, duration, resolution, frame rate, codecs, and camera metadata.
 - **Automated Reverse Geocoding**: Resolves hardware GPS coordinates into standardized location slugs (`Portland-OR`, `Sol-Duc-WA`) using `geopy` (Nominatim) with Open Location Code (Plus Codes) fallback.
 - **FPV Telemetry Softsub Muxing**: Detects Walksnail Avatar HD VTX identifiers in video comments. Because micro-drones lack real-time clocks, the script synchronizes timestamps from file creation times and uses FFmpeg to losslessly mux companion `.srt` telemetry logs into `.mp4` softsubs (`mov_text`).
-- **Archive Migration**: Organizes files into `01_raw_footage/YYYY_MM/01_videos/` or `02_stills/` and logs each item in SQLite under a unique ingestion `batch_id`.
+- **Staging-First Intake**: Moves standardized `unreviewed` files into `01_raw_footage/00_staging/01_videos/` or `02_stills/` and logs each item in SQLite under a unique ingestion `batch_id`. Files only move into `YYYY_MM/` once finalized at Commit, guaranteeing monthly archive folders never contain placeholder filenames.
 
 ### 2. Local Web Review & Culling App (`review_app/app.py`)
 
 A lightweight local Flask review tool launched via double-clicking **`Review Footage.command`** in Finder (or running on `http://localhost:5050`):
-- **Network-Optimized Video Streaming**: Supports HTTP byte-range requests for lag-free scrubbing over SMB network storage.
+- **Network-Optimized Video Streaming & Memory Safety**: Supports HTTP byte-range requests (256 KB chunks) for lag-free scrubbing over SMB, explicit WebKit/Blink hardware video decoder teardown on clip switches, bounded single-image preloading, and a server-side transcode concurrency semaphore (`sips`/`ffmpeg`).
+- **Resilient SMB Write Outbox**: Reads run against a local `/tmp/footage_review_cache.db` mirror for instant UI responsiveness, while writes serialize through `DELETE`-mode SQLite transactions backed by a persistent local outbox buffer (`~/.deepfield_stage_buffer.json`) that auto-flushes whenever the NAS DB is busy during long batch commits.
 - **FPV Telemetry HUD Toggle**: Toggles live flight telemetry subtitles (voltage, current, RSSI, satellite lock) directly over video playback.
 - **Lossless In-Place Trimming**: Sets In (`I`) and Out (`O`) cut points to cut pre-roll, landing idle, or dead takes using `ffmpeg -c copy`. Trimming operates safely through `/tmp` with automatic `#recycle` backups.
 - **Fail-Safe Culling**: Moves rejected clips into `/Volumes/deepfield/#recycle` with collision protection and instant zero-cost undelete (`U`).
@@ -144,13 +150,22 @@ A lightweight local Flask review tool launched via double-clicking **`Review Foo
 
 Executes deferred review actions staged in the SQLite database:
 - **Lossless Video Trimming**: Cuts files in-place with pre-trim backup verification and automatic retry.
-- **EXIF Geotagging**: Injects confirmed GPS coordinates into photo EXIF headers and QuickTime video atoms via ExifTool.
-- **In-Place Slug Renaming**: Converts approved scene descriptions into clean slugs, strips `_unreviewed`, and updates companion sidecars (`.thm`, `.lrv`).
+- **Metadata Embedding & Non-Destructive RAW XMP Sidecars**: Injects GPS, titles, descriptions, locations, and tags into JPEGs/HEICs/videos via ExifTool. For RAW stills (`.rw2`, `.dng`, etc.), leaves the binary RAW file untouched and writes/merges Darktable-native `<filename>.<ext>.xmp` sidecars (including hierarchical tags `Location|...`, `Camera|...`, `Deepfield|Reviewed`) while preserving any existing `darktable:*` edit history.
+- **Staging-to-Archive Move & Rename**: Converts approved scene descriptions into clean slugs, strips `_unreviewed`, moves finalized items (plus RAW+JPEG / Live Photo companions and `.xmp` sidecars) from `00_staging/` into `YYYY_MM/01_videos/` or `02_stills/`, and enforces **Darktable rename protection** so files already imported into Darktable are never renamed out from under its library.
+- **SMB Fault Tolerance**: Automatically cleans up stale `*_exiftool_tmp` files, retries transient SMB oplock errors, and pauses mid-batch cleanly if `/Volumes/deepfield` disconnects.
 - **Catalog Finalization**: Transitions record status to `reviewed` and stamps `reviewed_at`.
 - **Dry-Run Mode**: Supports `--dry-run` to preview all file operations before modifying disks.
 
-### 4. Supporting Utilities
+### 4. Darktable Integration (`services/darktable_sync.py` & `backfill_xmp_sidecars.py`)
 
+Deepfield acts as a clean pre-step ahead of **Darktable** for RAW photo development without stepping on Darktable's `library.db` or edit history:
+- **Non-Destructive Handoff**: `00_staging/` isolates unreviewed files until Commit, so Darktable's **"Add to library"** (in-place on `YYYY_MM/02_stills/`) only ever sees finalized stills with complete `.xmp` sidecars (including correlated GPS for non-GPS cameras like the Lumix DMC-G85).
+- **UI Guardrails**: The Review App checks Darktable's local `~/.config/darktable/library.db` (strict read-only) on demand, displaying **`🎨 In Darktable 🔒`** / **`🎨 Darktable Edited 🔒`** badges, locking disk renames on Darktable-tracked stills, and showing a one-click **`🎨 Open in Darktable`** button exclusively for imported stills.
+- **Two-Way Sync & Safe Disk Pruning (`🎨 Sync DT`)**: Reads Darktable star ratings (`-1`..`5`) and color labels (`red`, `yellow`, `green`, `blue`, `purple`) back into `footage_review.db` (enabling **Sort By → Darktable Rating: Highest** and star/color badges), and safely prunes DB rows + orphaned `.xmp` sidecars for photos deleted inside Darktable after verifying `/Volumes/deepfield` is mounted.
+
+### 5. Supporting Utilities
+
+- **`backfill_xmp_sidecars.py`**: Idempotently generates or merges Darktable `.xmp` sidecars for existing reviewed RAW stills without touching RAW binaries or `darktable:*` edit stacks.
 - **`sync_live_photos.py`**: Identifies Apple Live Photo pairs (matching HEIC stills and MOV companion clips), synchronizes their metadata bidirectionally, and ensures live photo pairs are renamed together.
 - **`backfill_catalog.py`**: Crawls historical monthly folders (`2026_*`) and catalogs existing library media into `footage_review.db`.
 - **`extract_all_gps.py`**: Multi-threaded batch scanner that extracts hardware GPS coordinates from cataloged media files lacking location tags.
@@ -215,9 +230,10 @@ Raw 4K video rapidly exhausts local storage. Deepfield employs a tiered archival
 
 ## Tech Stack & Tooling
 
-- **Database**: SQLite 3 with Write-Ahead Logging (`WAL` mode) and multi-threaded caching.
+- **Database**: SQLite 3 (`DELETE` journal mode over SMB) with a local `/tmp` read cache, serialized write transactions, and a persistent local outbox buffer (`~/.deepfield_stage_buffer.json`).
 - **Backend & Review Server**: Python 3.8+ / Flask / HTTP Byte-Range Streaming.
-- **Metadata & Geocoding**: ExifTool (`exiftool-vendored` equivalent via subprocess), `geopy` (OpenStreetMap Nominatim), and `openlocationcode`.
+- **Metadata & Geocoding**: ExifTool (embedded EXIF/QuickTime tags + non-destructive Darktable/Adobe XMP sidecars), `geopy` (OpenStreetMap Nominatim), and `openlocationcode`.
+- **RAW Development Integration**: Darktable (`~/.config/darktable/library.db` read-only sync + `<file>.<ext>.xmp` sidecar interoperability).
 - **Media Engine**: FFmpeg (stream copy trimming, telemetry muxing, frame extraction).
 - **Speech Engine**: Web Speech API (`webkitSpeechRecognition`) for real-time browser voice dictation.
 - **Launcher**: macOS shell script (`Review Footage.command`).
